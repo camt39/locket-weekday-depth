@@ -21,7 +21,7 @@ session = ort.InferenceSession(
 )
 INPUT_NAME = session.get_inputs()[0].name
 
-# Bộ nhận diện khuôn mặt siêu nhẹ (có sẵn trong OpenCV, không cần tải thêm)
+# Bộ nhận diện khuôn mặt siêu nhẹ có sẵn trong OpenCV
 FACE_FRONT = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
@@ -40,6 +40,7 @@ WEEKDAYS_VI = {
 }
 
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+STRETCH_Y = 1.55  # Độ kéo dài chữ theo chiều dọc (tăng lên 1.7 nếu muốn cao nữa)
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -74,7 +75,6 @@ def get_person_mask(pil_img: Image.Image) -> Image.Image:
     else:
         pred = np.zeros_like(pred)
 
-    # Làm sạch vùng bóng mờ nhạt để viền tách nét, không làm xám chữ
     pred = np.clip((pred - 0.35) / 0.45, 0.0, 1.0)
     mask_small = Image.fromarray((pred * 255).astype(np.uint8), mode="L")
     return mask_small.resize((1080, 1080), Image.Resampling.BILINEAR)
@@ -95,36 +95,50 @@ async def weekday_depth(request: Request):
     bg = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGBA")
     bg = ImageOps.fit(bg, (1080, 1080), method=Image.Resampling.LANCZOS)
 
-    # 2. Lấy thứ & ngày theo giờ Việt Nam (UTC+7)
+    # 2. Lấy thứ theo giờ Việt Nam (UTC+7)
     now_vn = datetime.now(timezone(timedelta(hours=7)))
     day_text = WEEKDAYS_VI[now_vn.weekday()]
-    date_text = now_vn.strftime("%d.%m.%Y")
 
-    # 3. Vẽ chữ lớn + bóng mờ
-    text_layer = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-    shadow_layer = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-
-    font_size = 165
+    # 3. Vẽ chữ rồi kéo dài theo chiều dọc cho phong cách
+    font_size = 175
     font = ImageFont.truetype(FONT_PATH, font_size)
-    draw_tmp = ImageDraw.Draw(text_layer)
-    while draw_tmp.textbbox((0, 0), day_text, font=font)[2] > 980 and font_size > 80:
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    while True:
+        bbox = probe.textbbox((0, 0), day_text, font=font)
+        if (bbox[2] - bbox[0]) <= 960 or font_size <= 80:
+            break
         font_size -= 5
         font = ImageFont.truetype(FONT_PATH, font_size)
 
-    bbox = draw_tmp.textbbox((0, 0), day_text, font=font)
-    tx = (1080 - (bbox[2] - bbox[0])) // 2 - bbox[0]
-    ty = 115
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    pad = 24
 
-    sd = ImageDraw.Draw(shadow_layer)
-    sd.text((tx, ty + 8), day_text, font=font, fill=(0, 0, 0, 145))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=10))
+    raw_txt = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
+    ImageDraw.Draw(raw_txt).text(
+        (pad - bbox[0], pad - bbox[1]),
+        day_text,
+        font=font,
+        fill=(255, 255, 255, 248),
+    )
 
-    td = ImageDraw.Draw(text_layer)
-    sub_font = ImageFont.truetype(FONT_PATH, 42)
-    sb = td.textbbox((0, 0), date_text, font=sub_font)
-    sx = (1080 - (sb[2] - sb[0])) // 2 - sb[0]
-    td.text((sx, 55), date_text, font=sub_font, fill=(255, 255, 255, 225))
-    td.text((tx, ty), day_text, font=font, fill=(255, 255, 255, 250))
+    new_h = int(round(raw_txt.height * STRETCH_Y))
+    tall_txt = raw_txt.resize((raw_txt.width, new_h), Image.Resampling.LANCZOS)
+
+    tx = (1080 - tall_txt.width) // 2
+    ty = 55  # Vị trí phía trên khung hình
+
+    text_layer = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
+    text_layer.paste(tall_txt, (tx, ty), tall_txt)
+
+    # Đổ bóng mềm từ lớp chữ đã kéo dài
+    shadow_alpha = tall_txt.split()[3].point(lambda a: int(a * 0.58))
+    shadow_block = Image.new("RGBA", tall_txt.size, (0, 0, 0, 0))
+    shadow_block.putalpha(shadow_alpha)
+
+    shadow_layer = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
+    shadow_layer.paste(shadow_block, (tx, ty + 10), shadow_block)
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=11))
 
     # 4. Ghép ảnh gốc + bóng + chữ
     out = Image.alpha_composite(bg, shadow_layer)
@@ -134,8 +148,8 @@ async def weekday_depth(request: Request):
     if has_human_face(bg):
         mask = get_person_mask(bg)
         mask_arr = np.asarray(mask)
-        # Kiểm tra tỷ lệ vùng chữ (y=50..290) bị che
-        text_band = mask_arr[50:290, 60:1020]
+        y_end = min(1080, ty + tall_txt.height)
+        text_band = mask_arr[max(0, ty):y_end, 60:1020]
         cover_ratio = float((text_band > 128).mean())
         if cover_ratio < 0.55:
             fg = bg.copy()
@@ -149,6 +163,6 @@ async def weekday_depth(request: Request):
     out_rgb.save(buf, format="JPEG", quality=90)
     result = buf.getvalue()
 
-    del bg, text_layer, shadow_layer, out, out_rgb, buf
+    del bg, raw_txt, tall_txt, shadow_alpha, shadow_block, text_layer, shadow_layer, out, out_rgb, buf
     gc.collect()
     return Response(content=result, media_type="image/jpeg")
