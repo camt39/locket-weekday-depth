@@ -3,3 +3,4 @@ uvicorn
 pillow
 numpy
 onnxruntime
+opencv-python-headless
