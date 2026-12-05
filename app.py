@@ -39,8 +39,8 @@ WEEKDAYS_VI = {
     6: "CHỦ NHẬT",
 }
 
-FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-STRETCH_Y = 1.55  # Độ kéo dài chữ theo chiều dọc (tăng lên 1.7 nếu muốn cao nữa)
+FONT_PATH = "/app/font.ttf"
+STRETCH_Y = 1.25  # Với Anton/Oswald để 1.15 - 1.25; với Playfair/Yeseva để 1.2 - 1.3 là vừa đẹp
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
